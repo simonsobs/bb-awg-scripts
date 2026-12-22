@@ -268,3 +268,105 @@ def get_pix_type_args(args):
         else:
             _, wcs = get_fullsky_geometry()  # Could be problematic if using all default values! # noq
     return pix_type, mfmt, car_map_template, nside, wcs
+
+
+def load_shared_sim_maps(comm, map_files, car_map_template=None, dec_margin_deg=5.0, logger=None):
+    """
+    Loads a set of CAR input simulation maps once per compute node into MPI
+    shared memory, so that all ranks on a node use the same copy instead of
+    each rank reading every map from disk for every atomic.
+
+    The ranks of a node split the reading between them (rank i of the node
+    reads maps i, i + node_size, ...). If car_map_template is given, only
+    the declination band covered by the template, plus dec_margin_deg on
+    each side, is kept. The full RA range is always kept, so the maps stay
+    pixel-aligned with the input files.
+
+    This is collective over comm: every rank must call it, with the same
+    map_files. Free the returned window collectively with win.Free() once
+    the maps are no longer needed.
+
+    Parameters
+    ----------
+        comm: MPI.Comm
+            Communicator over all ranks.
+        map_files: list of str
+            Paths of the input maps. Duplicates are ignored. All maps must
+            share the same geometry.
+        car_map_template: str
+            Optional path to the CAR geometry of the output maps, used to
+            restrict the declination range held in memory.
+        dec_margin_deg: float
+            Margin in degrees added to each side of the template's
+            declination range. Pointing outside the kept band would
+            silently project zeros, so keep this generous.
+        logger: logging.Logger
+            Optional logger.
+    Returns
+    -------
+        maps: dict
+            {map_file: enmap.ndmap}, views into the node-shared buffer.
+            They must be treated as read-only.
+        win: MPI.Win
+            The shared-memory window holding the maps.
+    """
+    from mpi4py import MPI
+
+    map_files = sorted(set(map_files))
+    nmaps = len(map_files)
+    rank = comm.Get_rank()
+    node_comm = comm.Split_type(MPI.COMM_TYPE_SHARED)
+    node_rank = node_comm.Get_rank()
+    node_size = node_comm.Get_size()
+
+    # Geometry of the input maps and of the declination band to keep
+    if rank == 0:
+        shape_full, wcs_full = enmap.read_map_geometry(map_files[0])
+        ny, nx = shape_full[-2:]
+        y0, y1 = 0, ny
+        if car_map_template is not None:
+            shape_t, wcs_t = enmap.read_map_geometry(car_map_template)
+            box = enmap.box(shape_t, wcs_t)  # [[dec0, ra0], [dec1, ra1]] in rad
+            margin = np.deg2rad(dec_margin_deg)
+            decs = [np.min(box[:, 0]) - margin, np.max(box[:, 0]) + margin]
+            ys = enmap.sky2pix(shape_full, wcs_full, [decs, [0.0, 0.0]])[0]
+            y0 = max(0, int(np.floor(np.min(ys))))
+            y1 = min(ny, int(np.ceil(np.max(ys))) + 1)
+        geom = (tuple(shape_full), wcs_full, y0, y1)
+    else:
+        geom = None
+    shape_full, wcs_full, y0, y1 = comm.bcast(geom, root=0)
+
+    # WCS of rows y0:y1 (same as slicing an ndmap)
+    wcs_cut = wcs_full.deepcopy()
+    wcs_cut.wcs.crpix[1] -= y0
+    shape_cut = tuple(shape_full[:-2]) + (y1 - y0, shape_full[-1])
+
+    dtype = np.dtype(np.float64)  # so3g projects from float64 maps
+    nbytes = nmaps * int(np.prod(shape_cut)) * dtype.itemsize
+    if rank == 0 and logger is not None:
+        logger.info(
+            f"Loading {nmaps} sim maps into node-shared memory: rows {y0}:{y1} "
+            f"of {shape_full[-2]}, {nbytes / 1024**3:.1f} GiB per node."
+        )
+
+    win = MPI.Win.Allocate_shared(nbytes if node_rank == 0 else 0, dtype.itemsize, comm=node_comm)
+    buf, _ = win.Shared_query(0)
+    arr = np.ndarray(buffer=buf, dtype=dtype, shape=(nmaps,) + shape_cut)
+
+    win.Fence()
+    for imap in range(node_rank, nmaps, node_size):
+        m = enmap.read_map(map_files[imap])
+        if tuple(m.shape) != tuple(shape_full):
+            raise ValueError(f"{map_files[imap]} has shape {m.shape}, expected {shape_full}.")
+        m = m[..., y0:y1, :]
+        if not (np.allclose(m.wcs.wcs.crpix, wcs_cut.wcs.crpix)
+                and np.allclose(m.wcs.wcs.cdelt, wcs_cut.wcs.cdelt)
+                and np.allclose(m.wcs.wcs.crval, wcs_cut.wcs.crval)):
+            raise ValueError(f"{map_files[imap]} does not share the geometry of {map_files[0]}.")
+        arr[imap] = m
+        del m
+    win.Fence()
+
+    maps = {fname: enmap.ndmap(arr[imap], wcs_cut) for imap, fname in enumerate(map_files)}
+    return maps, win

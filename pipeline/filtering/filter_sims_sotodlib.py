@@ -135,6 +135,25 @@ def main(args):
         if size > ntasks:
             logger.warning(f"You assign {ntasks} tasks to {size} workers. Consider using less workers.")
 
+    # Optionally hold every input sim map once per node in shared memory,
+    # instead of reading each one from disk for every atomic.
+    shared_maps, shared_win = None, None
+    if args.filtering.shared_sim_maps and pix_type != "car":
+        if rank == 0:
+            logger.warning("shared_sim_maps is only implemented for CAR maps; reading sim maps from disk.")
+    elif args.filtering.shared_sim_maps:
+        sim_files = [
+            f"{sim_dir}/" + sim_string_format.format(sim_id=sim_id, sim_type=sim_type, freq_channel=freq_channel)
+            for freq_channel, sim_id, sim_type in product(freq_channels, sim_ids, sim_types)
+        ]
+        t0 = time.time()
+        shared_maps, shared_win = fu.load_shared_sim_maps(
+            comm, sim_files, car_map_template=car_map_template,
+            dec_margin_deg=args.filtering.shared_sim_dec_margin, logger=logger,
+        )
+        if rank == 0:
+            logger.info(f"Shared sim maps loaded in {time.time() - t0:.1f} s.")
+
     # Dynamic distribution: each rank claims the next unprocessed task as
     # soon as it is free, so no rank sits idle while others still have a
     # long fixed queue.
@@ -210,6 +229,9 @@ def main(args):
         # use_data_aman flag in the preprocess config
         # files and store the AxisManager in the data_aman
         # dict.
+        # Per-atomic timing breakdown (seconds)
+        t_data = t_read = t_sim = t_mm = t_write = 0.0
+        t1 = time.time()
         try:
             data_aman = pp_util.multilayer_load_and_preprocess(
                 obs_id, configs_init, configs_proc, meta=meta, logger=logger, stop_for_sims=True, ignore_cfg_check=True
@@ -226,6 +248,7 @@ def main(args):
         except IndexError:
             logger.warning(f"NO DETECTORS LEFT AFTER RESTRICTING: ({patch}, {freq_channel}, {obs_id}, {wafer})")
             continue
+        t_data = time.time() - t1
 
         for sim_id, sim_type in product(sim_ids, sim_types):
             # Path to unfiltered simulation
@@ -235,9 +258,15 @@ def main(args):
             logger.debug(f"Loading ({patch}, {freq_channel}, {obs_id}, {wafer}) to filter {sim_type}, sim {sim_id}")
             start0 = time.time()
 
-            logger.debug(f"Loading {pix_type} map: {map_file}")
-            sim = read_map(map_file, pix_type, fields_hp=[0, 1, 2])
+            t1 = time.time()
+            if shared_maps is not None:
+                sim = shared_maps[map_file]  # read-only view, do not modify
+            else:
+                logger.debug(f"Loading {pix_type} map: {map_file}")
+                sim = read_map(map_file, pix_type, fields_hp=[0, 1, 2])
+            t_read += time.time() - t1
 
+            t1 = time.time()
             try:
                 aman = pp_util.multilayer_load_and_preprocess_sim(
                     obs_id,
@@ -265,12 +294,16 @@ def main(args):
             if aman.dets.count <= 1:
                 logger.warning(f"No detectors left in this atomic.({patch}, {freq_channel}, {obs_id}, {wafer}) ")
                 continue
+            t_sim += time.time() - t1
 
             # Run the mapmaker
+            t1 = time.time()
             wmap_dict, weights_dict = fu.make_map_wrapper(
                 aman, intra_obs_splits, pix_type, shape=None, wcs=wcs, nside=nside, logger=logger
             )
+            t_mm += time.time() - t1
 
+            t1 = time.time()
             for split_label in intra_obs_splits:
                 # We save only files for which we actually have data for a
                 # given null split
@@ -288,6 +321,7 @@ def main(args):
 
                     write_map(f_wmap, wmap, pix_type=pix_type, dtype=np.float32, nest=True)
                     write_map(f_w, w, pix_type=pix_type, dtype=np.float32, nest=True)
+            t_write += time.time() - t1
             end0 = time.time()
             logger.debug(
                 f"Filtered in {end0 - start0:.1f} seconds: "
@@ -299,10 +333,19 @@ def main(args):
             f"({patch}, {freq_channel}, {obs_id}, {wafer}) in "
             f"{time.time() - task_start:.1f} seconds."
         )
+        logger.info(
+            f"Timing task {task_id + 1}: total {time.time() - task_start:.1f} s, "
+            f"data {t_data:.1f}, map read {t_read:.1f}, sim preprocess {t_sim:.1f}, "
+            f"mapmaker {t_mm:.1f}, write {t_write:.1f}."
+        )
         logger.info(f"Done: task {task_id + 1}/{ntasks} (rank {rank}, {n_local_done} tasks claimed).")
 
     logger.info(f"Rank {rank} finished, claimed {n_local_done} tasks.")
     task_counter.free()
+    if shared_win is not None:
+        # Drop every view into the shared buffer before freeing it
+        shared_maps = sim = None
+        shared_win.Free()
     comm.Barrier()
     if rank == 0:
         end = time.time()
