@@ -212,8 +212,9 @@ def make_map_wrapper(
         wmap_dict[split_label] = result['weighted_map']
         weights_dict[split_label] = result['weight']
         # transform (3, 3, N, n) array to (3, N, n) keeping only diagonals
-        # in the first two dimensions
-        weights_dict[split_label] = np.moveaxis(weights_dict[split_label].diagonal(), -1, 0)
+        # in the first two dimensions. Copy, since a view would keep the full
+        # (3, 3, N, n) array in memory.
+        weights_dict[split_label] = np.moveaxis(weights_dict[split_label].diagonal(), -1, 0).copy()
 
     return wmap_dict, weights_dict
 

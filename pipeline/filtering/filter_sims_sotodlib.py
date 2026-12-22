@@ -124,6 +124,16 @@ def main(args):
     configs_init, _ = pp_util.get_preprocess_context(preprocess_config_init)
     configs_proc, ctx_proc = pp_util.get_preprocess_context(preprocess_config_proc)
 
+    # The real data are only needed if a step that runs on sims uses them
+    # (e.g. as a T2P template). Otherwise, don't load them at all.
+    needs_data_aman = any(
+        process.get("use_data_aman", False) and not process.get("skip_on_sim", False)
+        for configs in (configs_init, configs_proc)
+        for process in configs["process_pipe"]
+    )
+    if rank == 0:
+        logger.info(f"Real data needed to process sims: {needs_data_aman}.")
+
     # Initialize tasks for MPI sharing
     mpi_shared_list = atomic_metadata["science"]
 
@@ -232,10 +242,14 @@ def main(args):
         # Per-atomic timing breakdown (seconds)
         t_data = t_read = t_sim = t_mm = t_write = 0.0
         t1 = time.time()
+        # Free the previous atomic before loading the next one
+        data_aman = aman = wmap_dict = weights_dict = wmap = w = None
         try:
-            data_aman = pp_util.multilayer_load_and_preprocess(
-                obs_id, configs_init, configs_proc, meta=meta, logger=logger, stop_for_sims=True, ignore_cfg_check=True
-            )
+            if needs_data_aman:
+                data_aman = pp_util.multilayer_load_and_preprocess(
+                    obs_id, configs_init, configs_proc, meta=meta, logger=logger,
+                    stop_for_sims=True, ignore_cfg_check=True
+                )
         # After focal plane thinning, the data AxisManager might not have any
         # detectors left, resulting in one of several errors caught below.
         # TODO: We should account for those directly in sotodlib.
@@ -267,6 +281,8 @@ def main(args):
             t_read += time.time() - t1
 
             t1 = time.time()
+            # Free the previous sim before building the next one
+            aman = wmap_dict = weights_dict = wmap = w = None
             try:
                 aman = pp_util.multilayer_load_and_preprocess_sim(
                     obs_id,
@@ -286,6 +302,9 @@ def main(args):
                 continue
             except (OSError, KeyError) as err:
                 logger.warning(f"{err} ({patch}, {freq_channel}, {obs_id}, {wafer}) SKIPPING.")
+                continue
+            except IndexError:
+                logger.warning(f"NO DETECTORS LEFT AFTER RESTRICTING: ({patch}, {freq_channel}, {obs_id}, {wafer})")
                 continue
 
             if aman is None:
