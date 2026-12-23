@@ -76,7 +76,7 @@ def write_map(map_file, map, dtype=None, pix_type='hp', convert_muK_to_K=False, 
     map : np.ndarray
         Map to write.
     dtype : np.dtype, optional
-        Data type.
+        Data type to write. If None, CAR maps keep their own type.
     pix_type : str, optional
         Pixellization type.
     convert_muK_to_K : bool, optional
@@ -89,6 +89,9 @@ def write_map(map_file, map, dtype=None, pix_type='hp', convert_muK_to_K=False, 
     if pix_type == 'hp':
         hp.write_map(map_file, map, overwrite=True, dtype=dtype, nest=nest)
     else:
+        # enmap.write_map has no dtype argument, it writes the map's own type
+        if dtype is not None:
+            map = map.astype(dtype, copy=False)
         enmap.write_map(map_file, map)
 
 
@@ -106,7 +109,7 @@ def write_maps(out_fname, pix_type, bundled_map, weights_map, hits_map=None, fna
     fnames: list[str]
         List of file names going into a bundle.
     dtype: type
-        dtype for Healpix
+        Data type to write, for both pixelizations.
     """
     os.makedirs(os.path.dirname(out_fname), exist_ok=True)
     if fnames is not None:
