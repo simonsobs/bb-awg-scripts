@@ -221,6 +221,13 @@ class FilteringCfg(_Cfg):
         Removes atomic maps from disk upon coadding them
     overwrite_atomics: bool
         Overwrites atomic sim maps if they exist
+    shared_sim_maps: bool
+        Load every input sim map once per node into MPI shared memory
+        instead of reading it from disk for every atomic. Default True.
+        CAR only: HEALPix runs fall back to reading from disk.
+    shared_sim_dec_margin: float
+        Margin in degrees added around the declination range of
+        car_map_template when cutting the shared sim maps
     """
 
     preprocess_config_init: str
@@ -238,6 +245,8 @@ class FilteringCfg(_Cfg):
     nbatch_atomics: Optional[int] = None
     remove_atomics: bool = False
     overwrite_atomics: bool = True
+    shared_sim_maps: bool = True
+    shared_sim_dec_margin: float = 5.0
 
 
 @dataclass
